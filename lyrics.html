@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; img-src https: data:; style-src 'self'; script-src 'self'" />
+  <link rel="stylesheet" href="lyrics.css" />
+  <title>Текст песни</title>
+</head>
+<body data-status="empty">
+  <div id="app">
+    <main id="body">
+      <div id="scroll">
+        <div id="lines" hidden></div>
+        <div id="msg" hidden>
+          <div id="msg-icon"></div>
+          <div id="msg-title"></div>
+          <div id="msg-sub"></div>
+          <button id="btn-retry" hidden>Попробовать снова</button>
+        </div>
+      </div>
+    </main>
+  </div>
+  <script src="lyrics-renderer.js"></script>
+</body>
+</html>

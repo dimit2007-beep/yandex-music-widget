@@ -34,11 +34,12 @@ New-Item -ItemType Directory -Path $app -Force | Out-Null
 $files = @(
   'package.json',
   'main.js', 'clock-main.js',
-  'renderer.js', 'clock-renderer.js',
-  'preload.js', 'preload-clock.js', 'preload-menu.js',
-  'cdp.js', 'smtc.js', 'ym-api.js', 'foreground.js', 'single-instance.js',
+  'renderer.js', 'clock-renderer.js', 'lyrics-renderer.js',
+  'preload.js', 'preload-clock.js', 'preload-menu.js', 'preload-lyrics.js',
+  'cdp.js', 'smtc.js', 'ym-api.js', 'lyrics.js', 'foreground.js', 'single-instance.js',
   'menu-popup.js', 'menu-popup.html', 'menu-popup.css', 'menu-popup-renderer.js',
   'index.html', 'styles.css', 'clock.html', 'clock.css',
+  'lyrics.html', 'lyrics.css',
   'icon.ico', 'clock.ico', 'vendor'
 )
 foreach ($f in $files) {

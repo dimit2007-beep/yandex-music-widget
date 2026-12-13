@@ -232,6 +232,7 @@ function createWindow() {
     alwaysOnTop: true,
     skipTaskbar: true,
     transparent: true,
+    hasShadow: false,
     focusable: false, // клик по часам не делает их активным окном — рабочий стол остаётся активным
     title: 'Часы',
     icon: path.join(__dirname, 'clock.ico'), // своя иконка часов (alt-tab, отладка)

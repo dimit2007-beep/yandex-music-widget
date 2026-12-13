@@ -18,7 +18,10 @@ let locked = false;
 function applyUi(u) {
   const o = u.opacity == null ? 25 : u.opacity;
   const plate = $('plate');
-  plate.style.background = `rgba(14, 14, 18, ${o / 100})`;
+  // 1/255 вместо полного нуля: Windows иначе не доставляет клики по
+  // прозрачным пикселям и ПКМ работает только по цифрам
+  const alpha = o === 0 ? 0.004 : o / 100;
+  plate.style.background = `rgba(14, 14, 18, ${alpha})`;
   const blur = o === 0 ? 0 : o < 15 ? 2 : o < 35 ? 4 : 6;
   plate.style.backdropFilter = blur ? `blur(${blur}px)` : 'none';
   locked = !!u.locked;

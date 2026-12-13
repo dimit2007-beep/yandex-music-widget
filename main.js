@@ -26,6 +26,7 @@ const path = require('path');
 const fs = require('fs');
 const zlib = require('zlib');
 const { YMApi } = require('./ym-api');
+const { LyricsService } = require('./lyrics');
 const { SmtcWatcher, sendMediaKey } = require('./smtc');
 const { CdpWatcher, restartYmWithPort, isYmRunning } = require('./cdp');
 const { ForegroundWatcher } = require('./foreground');
@@ -75,11 +76,14 @@ let api = null;
 let cdpWatcher = null;
 let ymRestartTimer = null;
 let quitting = false;
+let lyricsWin = null;
 
 const userDir = app.getPath('userData');
 const tokenFile = path.join(userDir, 'token.json');
 const boundsFile = path.join(userDir, 'window.json');
+const lyricsBoundsFile = path.join(userDir, 'lyrics-window.json');
 const uiFile = path.join(userDir, 'ui.json');
+const lyricsUiFile = path.join(userDir, 'lyrics-ui.json');
 
 // настройки вида: buttons — показывать кнопки плеера, opacity — прозрачность фона плашки (%)
 const DEFAULT_UI = { buttons: true, opacity: 25, locked: false, display: 'top' };
@@ -97,9 +101,81 @@ function saveUi(ui) {
   fs.writeFileSync(uiFile, JSON.stringify(ui, null, 2));
 }
 
+// у окна текста свои прозрачность, фиксация и поведение без синхронного
+// текста — не зависят от плашки
+const DEFAULT_LYRICS_UI = { opacity: 25, locked: false, noText: 'search' };
+
+function loadLyricsUi() {
+  try {
+    return { ...DEFAULT_LYRICS_UI, ...JSON.parse(fs.readFileSync(lyricsUiFile, 'utf8')) };
+  } catch (_) {
+    return { ...DEFAULT_LYRICS_UI };
+  }
+}
+
+function saveLyricsUi(ui) {
+  fs.mkdirSync(userDir, { recursive: true });
+  fs.writeFileSync(lyricsUiFile, JSON.stringify(ui, null, 2));
+}
+
+// первый запуск после разделения настроек: берём текущий вид плашки, чтобы
+// окно текста не изменилось само; дальше файлы независимы
+function ensureLyricsUiFile() {
+  try {
+    JSON.parse(fs.readFileSync(lyricsUiFile, 'utf8'));
+    return;
+  } catch (_) {}
+  const base = loadUi();
+  saveLyricsUi({
+    opacity: base.opacity,
+    locked: !!base.locked,
+    noText: DEFAULT_LYRICS_UI.noText,
+  });
+}
+ensureLyricsUiFile();
+
 // кэш режима показа: loadUi() читает файл с диска, поэтому на каждый
 // mousemove/move его дёргать нельзя
 let displayMode = loadUi().display || 'top';
+
+// ------- текст песни (отдельное окно) -------
+// currentTrack — что играет сейчас (без прогресса), currentPlayback — прогресс
+// для подсветки строк; обновляются в deliverState, даже когда окно закрыто,
+// чтобы открытие показывало актуальный трек.
+let currentTrack = null;
+let currentPlayback = {
+  progressMs: 0,
+  paused: true,
+  receivedAt: 0,
+  timestampMs: 0,
+  durationMs: 0,
+  playbackSpeed: 1,
+};
+let lyricsState = {
+  track: null,
+  status: 'empty',
+  text: null,
+  lines: null,
+  synced: false,
+  reason: null,
+  source: null,
+  searchedOnline: false,
+};
+let lyricsKey = null; // для какого трека актуально состояние/загрузка
+let lyricsSeq = 0;    // защита от устаревших ответов при быстрой смене треков
+let lyricsRev = 0;    // версия состояния: renderer игнорирует устаревшие ответы
+let lyricsBoundsTimer = null;
+// пользователь открыл окно и не закрывал его вручную. Остаётся true, когда
+// окно спрятано автоматически из-за отсутствия синхронного текста.
+let lyricsWanted = false;
+let lyricsAutoHidden = false;
+// трек, который пользователь открыл вручную: в режиме «скрывать» не прячем
+// его окно сразу же, иначе пункт меню выглядит как мигание
+let lyricsManualKey = null;
+
+// токен нужен для полного текста (подписанная ручка); без него работает
+// публичный supplement, но он есть не у всех треков
+const lyricsService = new LyricsService(() => (api && !api.dead ? api.token : null));
 
 let oauthResolve = null; // promise токена для окна-инпута
 
@@ -180,6 +256,22 @@ function saveBounds() {
   } catch (_) {}
 }
 
+// границы окна текста: отдельный файл, восстановление тем же fitBounds
+function loadLyricsBounds() {
+  try {
+    return JSON.parse(fs.readFileSync(lyricsBoundsFile, 'utf8'));
+  } catch (_) {
+    return null;
+  }
+}
+
+function saveLyricsBounds() {
+  if (!lyricsWin || lyricsWin.isDestroyed()) return;
+  try {
+    fs.writeFileSync(lyricsBoundsFile, JSON.stringify(lyricsWin.getBounds()));
+  } catch (_) {}
+}
+
 function pushToRenderer(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
 }
@@ -201,6 +293,12 @@ function startServices() {
   // только с токеном. Показ и управление работают и без входа: CDP/SMTC
   // читают состояние, а команды жмут настоящие кнопки в приложении ЯМ.
   api = token ? new YMApi(token) : null;
+  // доступность текстов зависит от входа: старые «не найдено» больше не верны
+  lyricsService.clear();
+  if (lyricsWanted) {
+    lyricsKey = null;
+    ensureLyrics(true);
+  }
   pushToRenderer('yp:auth', { ok: !!token });
   // Ynison (серверный пуш «что играет на устройствах») убран: виджет берёт
   // музыку только с этого ПК — CDP из самого приложения ЯМ + SMTC как резерв
@@ -291,7 +389,7 @@ async function deliverState(st, source) {
     return;
   }
   if (st.receivedAt) lastPushedSampleAt = st.receivedAt;
-  pushToRenderer('yp:state', {
+  const payload = {
     trackId,
     title,
     artists,
@@ -305,7 +403,35 @@ async function deliverState(st, source) {
     paused: !!st.paused,
     liked,
     source,
-  });
+  };
+  pushToRenderer('yp:state', payload);
+
+  // Запоминаем трек для окна текста (даже если оно закрыто): при открытии
+  // покажем актуальную песню, а прогресс поможем подсветке строк.
+  currentTrack = {
+    trackId: payload.trackId,
+    title: payload.title,
+    artists: payload.artists,
+    album: payload.album,
+    cover: payload.cover,
+    durationMs: payload.durationMs,
+  };
+  currentPlayback = {
+    progressMs: payload.progressMs,
+    paused: payload.paused,
+    receivedAt: payload.receivedAt || Date.now(),
+    timestampMs: payload.timestampMs || Date.now(),
+    durationMs: payload.durationMs,
+    playbackSpeed: payload.playbackSpeed,
+  };
+  if (lyricsWanted) {
+    // сначала состояние (новый трек), затем прогресс: иначе синхронизация
+    // приходит раньше текста и сбрасывается вместе со сменой трека.
+    // lyricsWanted остаётся true, когда окно спрятано автоматически:
+    // так мы вовремя покажем его на следующем треке с LRC.
+    ensureLyrics();
+    pushLyricsSync();
+  }
 }
 
 // гарантируем, что ЯМ запущена с портом отладки (защищённо от сбоев).
@@ -438,6 +564,11 @@ function openLogin() {
 function logout() {
   try { fs.unlinkSync(tokenFile); } catch (_) {}
   stopServices();
+  lyricsService.clear();
+  if (lyricsWanted) {
+    lyricsKey = null;
+    ensureLyrics(true);
+  }
   pushToRenderer('yp:auth', { ok: false });
 }
 
@@ -514,6 +645,7 @@ function createWindow() {
     alwaysOnTop: true,
     skipTaskbar: true,
     transparent: true,
+    hasShadow: false,
     focusable: false, // клик по виджету не крадёт фокус у активного приложения
     title: 'Яндекс Музыка',
     webPreferences: {
@@ -550,6 +682,440 @@ function createWindow() {
   // (сам renderer вызывает 'ym:openMenu'; см. IPC-секцию)
 }
 
+// ---------------- окно текста песни ----------------
+
+function currentToken() {
+  return api && !api.dead && api.token ? api.token : null;
+}
+
+function lyricsIsOpen() {
+  return !!(lyricsWin && !lyricsWin.isDestroyed() && lyricsWin.isVisible());
+}
+
+function lyricsKeyOf(track) {
+  if (!track || !track.title) return null;
+  return track.trackId
+    ? 'id:' + track.trackId
+    : 'q:' + String(track.title).toLowerCase() + '|' + String(track.artists || '').toLowerCase();
+}
+
+function lyricsTrackOf(track) {
+  if (!track || !track.title) return null;
+  return {
+    trackId: track.trackId || null,
+    title: track.title,
+    artists: track.artists || null,
+    album: track.album || null,
+    cover: track.cover || null,
+    durationMs: track.durationMs || 0,
+  };
+}
+
+function pushLyricsState() {
+  if (!lyricsWin || lyricsWin.isDestroyed()) return;
+  lyricsWin.webContents.send('lyrics:data', {
+    ...lyricsState,
+    rev: ++lyricsRev,
+    authorized: !!currentToken(),
+    noText: loadLyricsUi().noText,
+  });
+}
+
+function pushLyricsSync() {
+  if (!lyricsWin || lyricsWin.isDestroyed()) return;
+  lyricsWin.webContents.send('lyrics:sync', {
+    progressMs: currentPlayback.progressMs,
+    paused: currentPlayback.paused,
+    receivedAt: currentPlayback.receivedAt,
+    timestampMs: currentPlayback.timestampMs,
+    durationMs: currentPlayback.durationMs,
+    playbackSpeed: currentPlayback.playbackSpeed,
+  });
+}
+
+// вид и клик-сквозь — те же правила, что у плашки: на рабочем столе окно
+// интерактивно, при активном чужом приложении клики проходят сквозь него
+function pushLyricsUi() {
+  if (!lyricsWin || lyricsWin.isDestroyed()) return;
+  lyricsWin.webContents.send('lyrics:ui', loadLyricsUi());
+}
+
+// прозрачность/фиксация/поведение без текста только окна текста (у плашки свои)
+function applyLyricsUi(patch) {
+  const before = loadLyricsUi();
+  const ui = { ...before, ...patch };
+  saveLyricsUi(ui);
+  if (!lyricsWin || lyricsWin.isDestroyed()) return;
+  if (lyricsWin.applyUi) lyricsWin.applyUi(ui);
+  pushLyricsUi();
+
+  // настройка «если нет синхронного текста» должна сработать сразу,
+  // не дожидаясь смены трека
+  if (patch && patch.noText && patch.noText !== before.noText && lyricsWanted) {
+    const synced = lyricsState.status === 'ready' && lyricsState.synced;
+    if (!synced) {
+      if (ui.noText === 'hide') {
+        if (
+          lyricsState.status === 'none' ||
+          (lyricsState.status === 'ready' && !lyricsState.synced)
+        ) {
+          lyricsState = {
+            ...lyricsState,
+            status: 'none',
+            text: null,
+            lines: null,
+            synced: false,
+            reason: 'not-synced',
+            source: null,
+            searchedOnline: false,
+          };
+          pushLyricsState();
+          if (lyricsIsOpen()) hideLyricsWindow(true);
+        } else {
+          lyricsKey = null;
+          ensureLyrics(true);
+        }
+      } else {
+        if (lyricsAutoHidden) {
+          lyricsAutoHidden = false;
+          showLyricsInactive();
+        }
+        lyricsKey = null;
+        ensureLyrics(true);
+      }
+    }
+  }
+}
+
+function pushLyricsFg() {
+  if (!lyricsWin || lyricsWin.isDestroyed()) return;
+  lyricsWin.webContents.send('lyrics:fgmode', fgNow);
+}
+
+// состояние галочки в трее (меню пересобирается при открытии/закрытии)
+function notifyLyricsOpen() {
+  if (tray) tray.setContextMenu(buildTrayMenu());
+}
+
+function defaultLyricsBounds() {
+  const fallback = { x: 100, y: 100, width: 470, height: 118 };
+  const wb = win && !win.isDestroyed() ? win.getBounds() : fallback;
+  let area;
+  try {
+    area = screen.getDisplayMatching(wb).workArea;
+  } catch (_) {
+    area = screen.getPrimaryDisplay().workArea;
+  }
+  const width = Math.max(260, Math.min(360, area.width - 24));
+  const height = Math.max(220, Math.min(480, area.height - 24));
+  // справа от плашки; нет места — слева
+  let x = wb.x + wb.width + 12;
+  if (x + width > area.x + area.width) x = wb.x - width - 12;
+  x = Math.max(area.x + 10, Math.min(x, area.x + area.width - width - 10));
+  const y = Math.max(area.y + 10, Math.min(wb.y, area.y + area.height - height - 10));
+  return { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) };
+}
+
+function createLyricsWindow() {
+  const bounds = fitBounds(loadLyricsBounds()) || defaultLyricsBounds();
+  const lyricsUi = loadLyricsUi();
+  lyricsWin = new BrowserWindow({
+    ...bounds,
+    useContentSize: true,
+    minWidth: 280,
+    minHeight: 220,
+    frame: false,
+    transparent: true,
+    hasShadow: false,
+    resizable: !lyricsUi.locked,
+    alwaysOnTop: displayMode !== 'desktop',
+    skipTaskbar: true,
+    focusable: false, // клик по тексту не крадёт фокус у активного приложения
+    show: false,
+    backgroundColor: '#00000000',
+    title: 'Текст песни',
+    // owned-окно: Windows не показывает его отдельной кнопкой на панели
+    // задач. skipTaskbar/focusable в Electron 33 этого не гарантируют —
+    // после setFocusable(true) кнопка «Текст песни» возвращается.
+    parent: win || undefined,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload-lyrics.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      backgroundThrottling: false,
+    },
+  });
+  lyricsWin.setAlwaysOnTop(displayMode !== 'desktop', 'screen-saver');
+  // «Зафиксировать положение» окна текста выключает и перетаскивание,
+  // и изменение размера (своя настройка, не общая с плашкой)
+  lyricsWin.applyUi = (ui) => {
+    if (!lyricsWin || lyricsWin.isDestroyed()) return;
+    lyricsWin.setMovable(!ui.locked);
+    lyricsWin.setResizable(!ui.locked);
+  };
+  lyricsWin.applyUi(lyricsUi);
+  // страховка: даже если Windows/Chromium всё же начнёт resize, при
+  // зафиксированном положении не даём изменить размер
+  lyricsWin.on('will-resize', (e) => {
+    if (loadLyricsUi().locked) e.preventDefault();
+  });
+  lyricsWin.loadFile('lyrics.html');
+
+  const saveSoon = () => {
+    clearTimeout(lyricsBoundsTimer);
+    lyricsBoundsTimer = setTimeout(saveLyricsBounds, 500);
+  };
+  lyricsWin.on('resize', saveSoon);
+  lyricsWin.on('move', saveSoon);
+  lyricsWin.on('close', saveLyricsBounds);
+  lyricsWin.on('show', () => {
+    notifyLyricsOpen();
+    ensureLyrics();
+    pushLyricsUi();
+    pushLyricsFg();
+    pushLyricsSync();
+    pushLyricsState();
+  });
+  lyricsWin.on('hide', notifyLyricsOpen);
+  lyricsWin.on('closed', () => {
+    lyricsWin = null;
+    lyricsWanted = false;
+    lyricsAutoHidden = false;
+    lyricsManualKey = null;
+    notifyLyricsOpen();
+  });
+  lyricsWin.webContents.on('did-finish-load', () => {
+    pushLyricsUi(); // сохранённая прозрачность/фиксация
+    pushLyricsFg(); // режим мог смениться, пока страница загружалась
+  });
+  lyricsWin.once('ready-to-show', () => {
+    if (!lyricsWin || lyricsWin.isDestroyed()) return;
+    // не забираем фокус у приложения, в котором работает пользователь
+    showLyricsInactive();
+  });
+}
+
+// auto=true — окно спрятано само из-за отсутствия синхронного текста:
+// пользователь его не закрывал, поэтому на следующем треке с LRC покажем снова
+function hideLyricsWindow(auto = false) {
+  if (!lyricsWin || lyricsWin.isDestroyed()) return;
+  if (auto) {
+    lyricsAutoHidden = true;
+  } else {
+    lyricsWanted = false;
+    lyricsAutoHidden = false;
+    lyricsManualKey = null;
+  }
+  // пока окно скрыто, оно не должно участвовать в передаче фокуса после
+  // закрытия меню (иначе повторное открытие активирует его)
+  lyricsWin.setFocusable(false);
+  lyricsWin.blur();
+  lyricsWin.hide();
+}
+
+// показать, не забирая фокус у активного приложения: окно всё время
+// нефокусируемое (как плашка), поэтому клик по тексту его не активирует
+function showLyricsInactive() {
+  if (!lyricsWin || lyricsWin.isDestroyed()) return;
+  lyricsWin.setFocusable(false);
+  lyricsWin.showInactive();
+}
+
+function toggleLyricsWindow() {
+  if (lyricsIsOpen()) {
+    hideLyricsWindow();
+    return;
+  }
+  // ручное открытие: даже если трек без LRC, показываем окно с состоянием,
+  // пока пользователь сам его не закроет или не сменится трек
+  lyricsWanted = true;
+  lyricsAutoHidden = false;
+  lyricsManualKey = lyricsKeyOf(currentTrack);
+  if (!lyricsWin || lyricsWin.isDestroyed()) {
+    createLyricsWindow();
+    return;
+  }
+  showLyricsInactive();
+}
+
+// обновить/загрузить текст для текущего трека. force — перезапросить (кнопка
+// «Попробовать снова»), иначе состояние переиспользуется до смены трека.
+function ensureLyrics(force = false) {
+  if (!lyricsWin || lyricsWin.isDestroyed()) return;
+  const track = currentTrack;
+  const key = lyricsKeyOf(track);
+  const mode = loadLyricsUi().noText === 'hide' ? 'hide' : 'search';
+  // ручной показ действует только для того трека, на котором открыли окно
+  if (lyricsManualKey && key !== lyricsManualKey) lyricsManualKey = null;
+
+  if (!key) {
+    if (lyricsKey !== null || lyricsState.status !== 'empty') {
+      lyricsKey = null;
+      lyricsSeq++;
+      lyricsState = {
+        track: null,
+        status: 'empty',
+        text: null,
+        lines: null,
+        synced: false,
+        reason: null,
+        source: null,
+        searchedOnline: false,
+      };
+      pushLyricsState();
+    }
+    return;
+  }
+  if (!force && key === lyricsKey) return;
+
+  lyricsKey = key;
+  const seq = ++lyricsSeq;
+  const tr = lyricsTrackOf(track);
+  lyricsState = {
+    track: tr,
+    status: 'loading',
+    text: null,
+    lines: null,
+    synced: false,
+    reason: null,
+    source: null,
+    searchedOnline: false,
+  };
+  pushLyricsState();
+
+  // окно было спрятано автоматически — показываем снова, как только
+  // появился синхронный текст (или результат интернет-поиска)
+  const showIfAutoHidden = () => {
+    if (!lyricsAutoHidden) return;
+    lyricsAutoHidden = false;
+    showLyricsInactive();
+    pushLyricsSync();
+  };
+
+  const setError = () => {
+    lyricsState = {
+      track: tr,
+      status: 'error',
+      text: null,
+      lines: null,
+      synced: false,
+      reason: 'error',
+      source: null,
+      searchedOnline: false,
+    };
+    pushLyricsState();
+  };
+
+  // в Яндексе только обычный текст без меток времени — для настройки это
+  // «текста нет»: либо прячем окно, либо ищем на стороннем сервисе
+  const handleNoSync = () => {
+    if (mode === 'hide') {
+      lyricsState = {
+        track: tr,
+        status: 'none',
+        text: null,
+        lines: null,
+        synced: false,
+        reason: 'not-synced',
+        source: null,
+        searchedOnline: false,
+      };
+      pushLyricsState();
+      if (lyricsWanted && lyricsManualKey !== key) hideLyricsWindow(true);
+      return;
+    }
+
+    lyricsState = {
+      track: tr,
+      status: 'searching',
+      text: null,
+      lines: null,
+      synced: false,
+      reason: null,
+      source: null,
+      searchedOnline: true,
+    };
+    pushLyricsState();
+    showIfAutoHidden();
+
+    lyricsService
+      .getOnline(track, force)
+      .then((on) => {
+        if (seq !== lyricsSeq) return;
+        const ok = !!(on && on.ok && on.text);
+        if (ok) {
+          lyricsState = {
+            track: tr,
+            status: 'ready',
+            text: on.text,
+            lines: Array.isArray(on.lines) ? on.lines : null,
+            synced: !!on.synced,
+            reason: null,
+            source: on.source || 'lrclib',
+            searchedOnline: true,
+          };
+        } else {
+          lyricsState = {
+            track: tr,
+            status: on && on.reason === 'error' ? 'error' : 'none',
+            text: null,
+            lines: null,
+            synced: false,
+            reason: (on && on.reason) || 'not-found',
+            source: null,
+            searchedOnline: true,
+          };
+        }
+        pushLyricsState();
+        showIfAutoHidden();
+      })
+      .catch((e) => {
+        if (seq !== lyricsSeq) return;
+        console.error('[lyrics online] ' + (e.message || e));
+        setError();
+        showIfAutoHidden();
+      });
+  };
+
+  lyricsService
+    .get(track, force)
+    .then((res) => {
+      if (seq !== lyricsSeq) return; // трек уже сменился
+      const ok = !!(res && res.ok && res.text);
+      const synced = !!(ok && res.synced && Array.isArray(res.lines) && res.lines.length);
+      if (!ok) {
+        if (res && res.reason === 'error') {
+          setError();
+        } else {
+          handleNoSync();
+        }
+        return;
+      }
+      if (synced) {
+        lyricsState = {
+          track: tr,
+          status: 'ready',
+          text: res.text,
+          lines: res.lines,
+          synced: true,
+          reason: null,
+          source: res.source || null,
+          searchedOnline: false,
+        };
+        pushLyricsState();
+        showIfAutoHidden();
+        return;
+      }
+      handleNoSync();
+    })
+    .catch((e) => {
+      if (seq !== lyricsSeq) return;
+      console.error('[lyrics] ' + (e.message || e));
+      setError();
+    });
+}
+
 // пункты ПКМ-меню виджета для popup-окна
 function buildMusicMenuItems(ui, authorized) {
   const OPACITIES = [0, 5, 10, 25, 40, 60, 80, 100];
@@ -557,6 +1123,7 @@ function buildMusicMenuItems(ui, authorized) {
     { id: 'toggle', label: 'Показать/скрыть' },
     { type: 'sep' },
     { id: 'buttons', label: 'Показывать кнопки', checked: !!ui.buttons },
+    { id: 'lyrics', label: 'Текст песни', checked: lyricsIsOpen() },
     {
       id: 'opacity',
       label: 'Прозрачность фона',
@@ -586,6 +1153,7 @@ function buildMusicMenuItems(ui, authorized) {
 function onMusicMenuPick(id) {
   if (id === 'toggle') return toggleWin();
   if (id === 'buttons') return applyUi({ buttons: !loadUi().buttons });
+  if (id === 'lyrics') return toggleLyricsWindow();
   if (id === 'lock') return applyUi({ locked: !loadUi().locked });
   if (id === 'restart') return restartWidgetNow();
   if (id === 'login') return openLogin();
@@ -601,6 +1169,51 @@ function onMusicMenuPick(id) {
   if (id === 'display-desktop') {
     return applyUi({ display: loadUi().display === 'desktop' ? 'top' : 'desktop' });
   }
+}
+
+// компактное ПКМ-меню самого окна текста
+function buildLyricsMenuItems() {
+  const ui = loadLyricsUi();
+  const OPACITIES = [0, 5, 10, 25, 40, 60, 80, 100];
+  return [
+    { id: 'lock', label: 'Зафиксировать положение', checked: !!ui.locked },
+    {
+      id: 'opacity',
+      label: 'Прозрачность фона',
+      items: OPACITIES.map((v) => ({
+        id: 'opacity-' + v,
+        label: v >= 100 ? 'Непрозрачный (100%)' : v === 0 ? 'Полностью прозрачный (0%)' : `Дымка ${v}%`,
+        checked: ui.opacity === v,
+      })),
+    },
+    {
+      id: 'notext',
+      label: 'Если нет синхронного текста',
+      items: [
+        {
+          id: 'notext-search',
+          label: 'Искать текст в интернете',
+          checked: ui.noText !== 'hide',
+        },
+        {
+          id: 'notext-hide',
+          label: 'Скрывать окно',
+          checked: ui.noText === 'hide',
+        },
+      ],
+    },
+    { type: 'sep' },
+    { id: 'close', label: 'Закрыть' },
+  ];
+}
+
+function onLyricsMenuPick(id) {
+  if (id === 'close') return hideLyricsWindow();
+  if (id === 'lock') return applyLyricsUi({ locked: !loadLyricsUi().locked });
+  if (id === 'notext-hide') return applyLyricsUi({ noText: 'hide' });
+  if (id === 'notext-search') return applyLyricsUi({ noText: 'search' });
+  const m = /^opacity-(\d+)$/.exec(id);
+  if (m) return applyLyricsUi({ opacity: Number(m[1]) });
 }
 
 // меню поверх нефокусируемого окна: на время открытия делаем окно фокусируемым,
@@ -629,6 +1242,14 @@ function applyDisplayMode() {
   // 'top': снова поверх всех окон
   if (desktop && win.isAlwaysOnTop()) win.setAlwaysOnTop(false);
   if (!desktop && !win.isAlwaysOnTop()) win.setAlwaysOnTop(true, 'screen-saver');
+  // окно текста живёт по тому же режиму показа
+  if (lyricsWin && !lyricsWin.isDestroyed()) {
+    if (mode === 'desktop') {
+      if (lyricsWin.isAlwaysOnTop()) lyricsWin.setAlwaysOnTop(false);
+    } else if (!lyricsWin.isAlwaysOnTop()) {
+      lyricsWin.setAlwaysOnTop(true, 'screen-saver');
+    }
+  }
   if (userHidden) {
     if (win.isVisible()) win.hide();
     return;
@@ -644,6 +1265,14 @@ function raiseWindow() {
   if (!win || win.isDestroyed()) return;
   win.setAlwaysOnTop(true, 'screen-saver');
   if (displayMode === 'desktop' && !userHidden) win.setAlwaysOnTop(false);
+}
+
+// то же для окна текста: взялись за него в режиме «рабочий стол» — поднять
+// над соседними normal-окнами
+function raiseLyricsWindow() {
+  if (!lyricsWin || lyricsWin.isDestroyed()) return;
+  lyricsWin.setAlwaysOnTop(true, 'screen-saver');
+  if (displayMode === 'desktop') lyricsWin.setAlwaysOnTop(false);
 }
 
 function applyUi(patch) {
@@ -700,6 +1329,12 @@ function buildTrayMenu() {
         { label: 'Показывать кнопки', type: 'radio', checked: !!ui.buttons, click: () => applyUi({ buttons: true }) },
         { label: 'Без кнопок (только трек)', type: 'radio', checked: !ui.buttons, click: () => applyUi({ buttons: false }) },
       ],
+    },
+    {
+      label: 'Текст песни',
+      type: 'checkbox',
+      checked: lyricsIsOpen(),
+      click: toggleLyricsWindow,
     },
     {
       label: 'Прозрачность фона',
@@ -781,6 +1416,80 @@ ipcMain.handle('ym:openMenu', async (_e, x, y) => {
     onPick: onMusicMenuPick,
     onClose: () => {},
   });
+});
+
+// ------- окно текста песни -------
+
+function fromLyricsWindow(e) {
+  return !!(lyricsWin && !lyricsWin.isDestroyed() && e.sender === lyricsWin.webContents);
+}
+
+// renderer окна текста загрузился: отдаём актуальное состояние. Загрузку
+// запускает событие 'show' окна, поэтому здесь её не дублируем — иначе
+// ответ мог бы прийти позже уже готового текста и перерисовать «Ищу текст…».
+ipcMain.handle('lyrics:ready', (e) => {
+  if (!fromLyricsWindow(e)) return null;
+  const snapshot = {
+    ...lyricsState,
+    rev: lyricsRev,
+    authorized: !!currentToken(),
+    ui: loadLyricsUi(), // свои прозрачность/фиксация окна текста
+    fg: fgNow,
+  };
+  pushLyricsSync(); // кадр от 'show' мог прийти до подписки renderer'а
+  return snapshot;
+});
+
+// «Попробовать снова»: сбросить кэш и перезапросить текст
+ipcMain.handle('lyrics:retry', (e) => {
+  if (!fromLyricsWindow(e)) return false;
+  lyricsKey = null;
+  ensureLyrics(true);
+  pushLyricsSync();
+  return true;
+});
+
+ipcMain.handle('lyrics:close', (e) => {
+  if (fromLyricsWindow(e)) hideLyricsWindow();
+});
+
+// клик-сквозь: на рабочем столе окно интерактивно, над чужим приложением —
+// полностью прозрачно для мыши (как плашка, но без кнопок)
+ipcMain.handle('lyrics:ignoreMouse', (e, v) => {
+  if (fromLyricsWindow(e)) lyricsWin.setIgnoreMouseEvents(!!v, { forward: true });
+});
+
+// ПКМ по окну текста — своё компактное popup-меню
+ipcMain.handle('lyrics:openMenu', (e, x, y) => {
+  if (!fromLyricsWindow(e) || !lyricsWin.isVisible()) return false;
+  const px = Number(x);
+  const py = Number(y);
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return false;
+  openMenuPopup({
+    x: px,
+    y: py,
+    payload: { items: buildLyricsMenuItems() },
+    onPick: onLyricsMenuPick,
+    onClose: () => {},
+  });
+  return true;
+});
+
+// ручное перетаскивание окна текста (drag-области глотали ПКМ)
+ipcMain.handle('lyrics:getPosition', (e) => {
+  if (!fromLyricsWindow(e)) return null;
+  return lyricsWin.getPosition();
+});
+ipcMain.handle('lyrics:raise', (e) => {
+  if (fromLyricsWindow(e)) raiseLyricsWindow();
+});
+ipcMain.on('lyrics:moveTo', (e, x, y) => {
+  if (!fromLyricsWindow(e)) return;
+  if (loadLyricsUi().locked) return; // зафиксировано — не двигаем
+  const nx = Math.round(Number(x));
+  const ny = Math.round(Number(y));
+  if (!Number.isFinite(nx) || !Number.isFinite(ny)) return;
+  lyricsWin.setPosition(nx, ny, false);
 });
 
 // ручное перетаскивание
@@ -885,6 +1594,7 @@ app.whenReady().then(async () => {
     const fg = new ForegroundWatcher((info) => {
       fgNow = info.mode === 'desktop' ? 'desktop' : 'window';
       if (win && !win.isDestroyed()) win.webContents.send('yp:fgmode', fgNow);
+      pushLyricsFg();
     }, process.pid);
     fg.start();
   }
@@ -892,6 +1602,7 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   saveBounds();
+  saveLyricsBounds();
   quitting = true;
 });
 

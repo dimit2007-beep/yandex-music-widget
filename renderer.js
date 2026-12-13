@@ -222,7 +222,10 @@ window.addEventListener('mouseout', (e) => {
 
 function applyUi(u) {
   const o = u.opacity == null ? 25 : u.opacity;
-  document.getElementById('widget').style.background = `rgba(14, 14, 18, ${o / 100})`;
+  // 1/255 вместо полного нуля: Windows иначе не доставляет клики по
+  // прозрачным пикселям и ПКМ работает только по обложке/тексту
+  const alpha = o === 0 ? 0.004 : o / 100;
+  document.getElementById('widget').style.background = `rgba(14, 14, 18, ${alpha})`;
   const blur = o === 0 ? 0 : o < 15 ? 2 : o < 35 ? 4 : 6; // чем прозрачнее, тем меньше блюр
   document.getElementById('widget').style.backdropFilter = blur ? `blur(${blur}px)` : 'none';
   document.body.classList.toggle('no-buttons', u.buttons === false);
