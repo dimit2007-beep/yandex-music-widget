@@ -1,6 +1,3 @@
-node_modules/
 build/
 *.log
-window.json
-token.json
-ui.json
+native/gui/target/

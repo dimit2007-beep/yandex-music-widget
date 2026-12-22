@@ -5,53 +5,56 @@
 
 ## Запуск
 
-Двойной клик по `start.vbs` — запустит виджет и часы без окна консоли.
-Повторный запуск ничего не дублирует. Или из терминала:
+Готовая сборка лежит в `D:\programms\YMMusicWidget` (пересобирается командой
+`powershell -File build.ps1` в `build\YMMusicWidget`). Запуск — двойной клик по
+`YMMusicWidget.exe` (виджет) и `YMClock.exe` (часы); автозапуск —
+`Автозапуск.vbs`.
+
+Для запуска из дерева исходников (после `cargo build --release --bins` в
+`native\gui`):
 
 ```
-start.bat              # виджет + часы
+start.bat              # виджет + часы (native\gui\target\release)
 start.bat -Only widget # только виджет
 start.bat -Only clock  # только часы
 start.bat -Stop        # остановить оба
 ```
 
-npm-вариант тоже работает (если `node` в PATH): `npm start`, `npm run clock`.
+Защита от дублей встроена в сами приложения, независимо от стартеров:
+повторный запуск просит уже работающий экземпляр показаться и закрывается
+сам. Лок — именованный мьютекс Windows, у виджета и часов он независимый.
 
-Защита от дублей встроена и в сами приложения, независимо от vbs-стартеров:
-повторный запуск (`npm start` поверх портативной сборки и т.п.) просит уже
-работающий экземпляр показаться и закрывается сам. Лок — именованный pipe
-Windows, у виджета и часов он независимый.
+## Портативная сборка (нативный Rust, без Node и npm)
 
-## Портативная сборка (без Node и npm)
+`powershell -File build.ps1` собирает `build\YMMusicWidget` — одну плоскую
+папку, которая работает сама по себе и не требует на целевой машине ни
+Electron, ни Node.js, ни Rust:
 
-`powershell -File build.ps1` собирает `build\YMMusicWidget` — папку, которая
-работает сама по себе и ставит во главу угла только запуск. Весь рантайм
-лежит в подпапке `app\`, а в корне — только файлы запуска и автозагрузки:
-
-- `Виджет.vbs` — запустить только виджет
-- `Часы.vbs` — запустить только часы
-- `Виджет и часы.vbs` — запустить оба (докидывает недостающее, дублей не плодит)
-- `Автозапуск виджета.vbs` — включить/выключить автозапуск виджета
-- `Автозапуск часов.vbs` — включить/выключить автозапуск часов
-- `ЗАПУСК.txt` — шпаргалка
+- `YMMusicWidget.exe` — виджет
+- `YMClock.exe` — часы
+- `icon.ico`, `clock.ico` — иконки (exe подгружают их для трея)
+- `Автозапуск.vbs` — включить/выключить автозапуск виджета и часов
 
 Папку можно держать где угодно и копировать на другой компьютер —
-устанавливать ничего не нужно. После переноса папки включите автозапуск
-заново (обновятся пути в реестре). `build.ps1 -Zip` дополнительно упакует
-всё в zip.
+устанавливать ничего не нужно. После переноса папки запустите `Автозапуск.vbs`
+ещё раз: если записи уже указывают на эту папку, скрипт выключит автозапуск,
+иначе пропишет новые пути. `build.ps1 -Zip` дополнительно упакует всё в zip.
 
-У exe свои иконки: `YMMusicWidget.exe` — жёлтая плашка с нотой,
+У exe свои иконки и версия: `YMMusicWidget.exe` — жёлтая плашка с нотой,
 `YMClock.exe` — жёлтая плашка с циферблатом; в автозапуск часов
 прописывается именно `YMClock.exe`, поэтому Windows показывает там
 значок часов. Часы рисуют `clock.ico` по образцу `icon.ico`
 (перегенерировать: `powershell -File make-clock-ico.ps1`).
 
-Node.js и npm нужны только для разработки и пересборки (`npm run build`).
+Для пересборки из исходников нужен Rust (`cargo build --release --bins` в
+`native\gui`; для GNU-таргета — `gcc`/`ar` в PATH). Если `cargo` или
+компилятора нет, `build.ps1` берёт готовые `ym-widget.exe` и `ym-clock.exe`
+из корня репозитория. Иконки и версия в exe вшиваются через `rcedit`
+(`tools\rcedit-x64.exe`; без него exe остаются без иконки).
 
-`templates\` — это исходники-шаблоны, а не рабочие файлы: сам по себе
-такой vbs не работает (рядом нет папки `app`). Запускать нужно из
-собранной папки — шаблон при попытке запуска из исходников сам
-подскажет об этом сообщением.
+`templates\` — это исходник-шаблон `Автозапуск.vbs`, а не рабочий файл: рядом
+с ним нет exe, поэтому при запуске из репозитория он ругнётся. Рабочая копия
+попадает в собранную папку при `build.ps1`.
 
 ## Что умеет
 
@@ -125,11 +128,13 @@ Node.js и npm нужны только для разработки и перес
 
 ## Автозапуск (по желанию)
 
-В портативной сборке — два отдельных переключателя: `Автозапуск
-виджета.vbs` и `Автозапуск часов.vbs` (один запуск включает,
-ещё один — выключает; записи в `HKCU\...\Run`, у каждого своя).
-Запись часов указывает на `app\YMClock.exe` — лаунчер со своей иконкой,
-который запускает `YMMusicWidget.exe --clock` и сразу завершается.
+В портативной сборке — один переключатель `Автозапуск.vbs`: первый запуск
+добавляет в автозапуск виджет (`YMMusicWidget.exe`) и часы (`YMClock.exe`),
+повторный — убирает оба (записи в `HKCU\...\Run` с именами `YMMusicWidget` и
+`YMMusicWidgetClock`). После переноса папки запустите файл ещё раз — скрипт
+обновит пути. Запись часов указывает на `YMClock.exe` — самостоятельные
+нативные часы со своей иконкой (отдельный процесс, своя прозрачность и
+фиксация).
 
 Для dev-запуска из папки репозитория — вручную через реестр
 (путь подставь свой):
@@ -137,31 +142,39 @@ Node.js и npm нужны только для разработки и перес
 ```powershell
 New-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" `
   -Name "YMMusicWidget" `
-  -Value "D:\programms\yandex-music-widget\node_modules\electron\dist\electron.exe D:\programms\yandex-music-widget" `
+  -Value "D:\programms\YMMusicWidget\YMMusicWidget.exe" `
   -PropertyType String -Force
 ```
 
 ## Файлы
 
-- `main.js` — виджет: окно, трей, меню, OAuth, службы, IPC
-- `clock-main.js` — отдельное приложение часов (запуск: `electron . --clock`)
-- `cdp.js` — читалка состояния из приложения ЯМ по DevTools-протоколу + клики
-- `smtc.js` — резервный источник: системная медийная сессия Windows (PowerShell)
-- `ym-api.js` — REST API Яндекс Музыки (обогащение и лайки; нужен токен)
-- `lyrics.js` — текст песни из Яндекс Музыки: подписанная ручка LRC/TEXT
-  (с токеном), публичный `supplement` (без входа) и запасной поиск на lrclib.net
-- `foreground.js` — «поверх всех» / «только рабочий стол», z-порядок, клик-сквозь
-- `single-instance.js` — один экземпляр на приложение (лок через именованный
-  pipe: штатный requestSingleInstanceLock делит виджет и часы по общей userData)
-- `menu-popup.js`, `menu-popup.html/css/renderer.js`, `preload-menu.js` — popup-меню по ПКМ
-- `renderer.js`, `index.html`, `styles.css`, `preload.js` — плашка
-- `lyrics.html`, `lyrics.css`, `lyrics-renderer.js`, `preload-lyrics.js` — окно текста песни
-- `clock.html`, `clock.css`, `clock-renderer.js`, `preload-clock.js` — часы
-- `start.bat`, `start.ps1`, `start.vbs` — запуск и остановка
-- `build.ps1` — сборка портативной папки `build\YMMusicWidget` (без Node/npm)
-- `templates\` — шаблоны стартеров и инструкция для портативной сборки
+Нативное приложение (Rust + Win32, `native\gui`):
+
+- `native\gui\src\main.rs` — точка входа `ym-widget.exe`: окна, трей, движок
+- `native\gui\src\ui_widget.rs` — плашка: рендер, кнопки, drag/ресайз, меню, трей
+- `native\gui\src\ui_lyrics.rs` — окно «Текст песни»
+- `native\gui\src\bin\ym-clock.rs` — часы `ym-clock.exe`
+- `native\gui\src\paint.rs` — рендер: layered-окно, DirectWrite-текст, скругления, тень
+- `native\gui\src\engine.rs` — агрегация CDP + SMTC + API
+- `native\gui\src\cdp.rs` — CDP к приложению ЯМ: чтение состояния и клики
+- `native\gui\src\smtc.rs` — системная медийная сессия Windows (SMTC)
+- `native\gui\src\api.rs` — REST API Яндекс Музыки (обогащение и лайки)
+- `native\gui\src\lyrics.rs` — текст песни (Яндекс, lrclib.net, кэш)
+- `native\gui\src\auth.rs` — OAuth-вход и токен (DPAPI)
+- `native\gui\src\win.rs` — Win32 FFI: layered-окна, меню, трей, single instance,
+  foreground watcher, work areas, DPI
+- `native\gui\src\state.rs` — типы, настройки, логирование
+- `native\gui\PORT.md` — план и журнал порта
+
+Сборка и запуск:
+
+- `build.ps1` — сборка портативной папки `build\YMMusicWidget` (+ `-Zip`)
+- `templates\` — шаблон `Автозапуск.vbs` для портативной сборки
+- `start.bat`, `start.ps1`, `start.vbs` — dev-запуск и остановка
 - `icon.ico` — иконка виджета; `clock.ico` — иконка часов
 - `make-clock-ico.ps1` — генератор `clock.ico` (стиль берёт из `icon.ico`)
-- `clock-launcher.cs` — исходник `YMClock.exe` (компилируется в build.ps1)
-- `probe-cdp.js` — ручная проверка CDP (для отладки)
-- `vendor/ws` — WebSocket-клиент (нужен для CDP; вендорная копия — без npm install)
+- `tools\rcedit-x64.exe` — вшивание иконок и версии в exe при сборке
+- `ym-widget.exe`, `ym-clock.exe` — готовые бинарники для сборки без Rust
+
+Electron-версия удалена из рабочей копии и остаётся только в истории git
+(последний коммит с ней — `f469711`).

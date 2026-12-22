@@ -1,0 +1,40 @@
+[package]
+name = "ym-widget"
+version = "2.0.0"
+edition = "2021"
+description = "Native Rust Yandex Music widget for Windows (replaces Electron)"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["ico", "png", "jpeg", "webp"] }
+ureq = { version = "2", features = ["json", "tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tungstenite = "0.21"
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+percent-encoding = "2"
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+  "implement",
+  "Foundation",
+  "Foundation_Collections",
+  "Media_Control",
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Shell",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_DirectWrite",
+  "Win32_System_LibraryLoader",
+  "Win32_Security_Cryptography",
+  "Win32_System_Threading",
+  "Win32_System_Time",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

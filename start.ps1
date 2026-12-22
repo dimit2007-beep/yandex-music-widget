@@ -1,10 +1,10 @@
-# Запуск виджета и часов Яндекс Музыки.
-# Идемпотентно: уже запущенные экземпляры не дублируются.
+# Dev launcher for the native Rust widget and clock.
+# Repeated launches do nothing (the apps themselves are single-instance).
 #
-#   .\start.ps1              # виджет + часы
-#   .\start.ps1 -Only widget # только виджет
-#   .\start.ps1 -Only clock  # только часы
-#   .\start.ps1 -Stop        # остановить оба
+#   .\start.ps1              # widget + clock
+#   .\start.ps1 -Only widget # widget only
+#   .\start.ps1 -Only clock  # clock only
+#   .\start.ps1 -Stop        # stop both
 param(
   [switch]$Stop,
   [ValidateSet('widget', 'clock')]
@@ -13,23 +13,31 @@ param(
 
 $ErrorActionPreference = 'SilentlyContinue'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$exe = Join-Path $dir 'node_modules\electron\dist\electron.exe'
+$rel = Join-Path $dir 'native\gui\target\release'
+$widget = Join-Path $rel 'ym-widget.exe'
+if (-not (Test-Path $widget)) { $widget = Join-Path $dir 'ym-widget.exe' }
+$clock = Join-Path $rel 'ym-clock.exe'
+if (-not (Test-Path $clock)) { $clock = Join-Path $dir 'ym-clock.exe' }
 
-# главные процессы electron этого проекта (дочерние --type=* не главные)
-$mine = Get-CimInstance Win32_Process -Filter "Name='electron.exe'" |
-  Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -notmatch '--type=' }
+function Running([string]$path) {
+  $name = [IO.Path]::GetFileNameWithoutExtension($path)
+  @(Get-Process -Name $name -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -eq $path }).Count -gt 0
+}
 
 if ($Stop) {
-  $mine | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+  foreach ($p in @($widget, $clock)) {
+    $name = [IO.Path]::GetFileNameWithoutExtension($p)
+    Get-Process -Name $name -ErrorAction SilentlyContinue |
+      Where-Object { $_.Path -eq $p } |
+      ForEach-Object { Stop-Process -Id $_.Id -Force }
+  }
   exit
 }
 
-$widgetRunning = @($mine | Where-Object { $_.CommandLine -notmatch '--clock' }).Count -gt 0
-$clockRunning  = @($mine | Where-Object { $_.CommandLine -match '--clock' }).Count -gt 0
-
-if (($Only -eq '' -or $Only -eq 'widget') -and -not $widgetRunning) {
-  Start-Process -FilePath $exe -ArgumentList @('.') -WorkingDirectory $dir | Out-Null
+if (($Only -eq '' -or $Only -eq 'widget') -and -not (Running $widget)) {
+  Start-Process -FilePath $widget -WorkingDirectory (Split-Path -Parent $widget) | Out-Null
 }
-if (($Only -eq '' -or $Only -eq 'clock') -and -not $clockRunning) {
-  Start-Process -FilePath $exe -ArgumentList @('.', '--clock') -WorkingDirectory $dir | Out-Null
+if (($Only -eq '' -or $Only -eq 'clock') -and -not (Running $clock)) {
+  Start-Process -FilePath $clock -WorkingDirectory (Split-Path -Parent $clock) | Out-Null
 }
